@@ -1,0 +1,147 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-signoz-cloud-config
+  namespace: monitoring
+data:
+  config.yaml: |
+    # Extensions - K8s Observer for dynamic discovery
+    extensions:
+      k8s_observer:
+        auth_type: serviceAccount
+        node: ${K8S_NODE_NAME}
+        observe_pods: true
+        observe_nodes: true
+        observe_services: true
+      
+      # Health check extension
+      health_check:
+        endpoint: "0.0.0.0:13133"
+        
+      # Memory ballast for performance
+      memory_ballast:
+        size_mib: 64
+
+    receivers:
+      # CRITICAL: Receiver Creator - Dynamic receiver creation based on K8s observer
+      receiver_creator:
+        watch_observers: [k8s_observer]
+        receivers:
+          # Kubelet stats for each discovered node
+          kubeletstats:
+            rule: type == "k8s.node"
+            config:
+              auth_type: serviceAccount
+              collection_interval: 10s
+              endpoint: "`endpoint`:`kubelet_endpoint_port`"
+              insecure_skip_verify: true
+              metric_groups:
+                - container
+                - pod
+                - node
+        
+      # K8s Cluster Receiver - Core cluster metrics
+      k8s_cluster:
+        auth_type: serviceAccount
+        collection_interval: 10s
+        node_conditions_to_report:
+          - Ready
+          - MemoryPressure  
+          - DiskPressure
+          - PIDPressure
+        allocatable_types_to_report:
+          - cpu
+          - memory
+          - ephemeral-storage
+          - storage
+        
+      # K8s Events - Critical for monitoring pod state changes
+      k8s_events:
+        auth_type: serviceAccount
+        # Monitor all namespaces for comprehensive coverage
+        namespaces: [default, kube-system, monitoring]
+        
+      # OTLP receiver for any additional metrics
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+
+    processors:
+      # Memory limiter - prevent OOM
+      memory_limiter:
+        limit_mib: 400
+        spike_limit_mib: 100
+        check_interval: 5s
+        
+      # Batch processor for efficient sending
+      batch:
+        timeout: 10s
+        send_batch_size: 1024
+        send_batch_max_size: 2048
+        
+      # Resource processor - add cluster metadata
+      resource:
+        attributes:
+          - key: k8s.node.name
+            value: ${K8S_NODE_NAME}
+            action: insert
+          - key: k8s.cluster.name
+            value: ${K8S_CLUSTER_NAME}
+            action: insert
+          - key: deployment.environment
+            value: "minikube-local"
+            action: insert
+            
+      # Attributes processor for service identification
+      attributes:
+        actions:
+          - key: service.name
+            value: "kubernetes-monitoring"
+            action: insert
+          - key: service.version
+            value: "1.0.0"
+            action: insert
+            
+    exporters:
+      # SigNoz Cloud OTLP Exporter
+      otlp:
+        endpoint: "ingest.in.signoz.cloud:443"
+        tls:
+          insecure: false
+        headers:
+          "signoz-ingestion-key": "${SIGNOZ_INGESTION_KEY}"
+        
+          
+      # Debug exporter for troubleshooting
+      debug:
+        verbosity: basic
+        sampling_initial: 5
+        sampling_thereafter: 200
+
+    # Service configuration
+    service:
+      extensions: [k8s_observer, health_check, memory_ballast]
+      
+      pipelines:
+        metrics:
+          receivers: [receiver_creator, k8s_cluster, otlp]
+          processors: [memory_limiter, batch, resource, attributes]
+          exporters: [otlp, debug]
+
+        logs:
+          receivers: [k8s_events]
+          processors: [memory_limiter, batch, resource]
+          exporters: [otlp, debug] 
+          
+      # Telemetry for the collector itself
+      telemetry:
+        logs:
+          level: "debug"
+          development: false
+          encoding: "json"
+        metrics:
+          level: "detailed"
+          address: "0.0.0.0:8888"
